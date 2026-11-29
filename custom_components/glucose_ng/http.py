@@ -1,13 +1,11 @@
 
 from __future__ import annotations
-import asyncio
 import hashlib
 import hmac
 import json
 import logging
 import time
 import uuid
-from collections import defaultdict
 from datetime import timedelta, datetime, timezone
 from http import HTTPStatus
 from typing import Callable, Optional
@@ -35,26 +33,44 @@ MAX_HISTORY_COUNT = 1000      # max entries returned per GET request
 # Brute-force rate limiting
 # ---------------------------------------------------------------------------
 
-_FAIL_WINDOW_SECONDS = 60   # sliding window length
-_FAIL_MAX = 10               # max failures allowed per IP per window
-_FAIL_DELAY_SECONDS = 2      # sleep added after threshold is reached
+_FAIL_WINDOW_SECONDS = 60    # sliding window length
+_FAIL_MAX = 10               # failures allowed per IP per window; further requests get 429
+_FAIL_MAX_TRACKED = 1000     # cap on distinct IPs kept in memory
 
 # ip -> list of failure timestamps (monotonic)
-_fail_log: dict[str, list[float]] = defaultdict(list)
+_fail_log: dict[str, list[float]] = {}
 
 
-def _record_auth_failure(remote_ip: str) -> bool:
-    """Record a failure for remote_ip. Returns True if the rate limit is now exceeded."""
+def _recent_failures(remote_ip: str, now: float) -> list[float]:
+    """Return the in-window failures for remote_ip, dropping the entry once empty."""
+    recent = [t for t in _fail_log.get(remote_ip, ()) if now - t < _FAIL_WINDOW_SECONDS]
+    if recent:
+        _fail_log[remote_ip] = recent
+    else:
+        _fail_log.pop(remote_ip, None)
+    return recent
+
+
+def _is_locked_out(remote_ip: str) -> bool:
+    """True if remote_ip has reached _FAIL_MAX failures within the window."""
+    return len(_recent_failures(remote_ip, time.monotonic())) >= _FAIL_MAX
+
+
+def _record_auth_failure(remote_ip: str) -> None:
+    """Record a failed attempt for remote_ip, keeping storage bounded."""
     now = time.monotonic()
-    timestamps = _fail_log[remote_ip]
-    # Discard entries outside the window
-    _fail_log[remote_ip] = [t for t in timestamps if now - t < _FAIL_WINDOW_SECONDS]
-    _fail_log[remote_ip].append(now)
-    return len(_fail_log[remote_ip]) > _FAIL_MAX
+    recent = _recent_failures(remote_ip, now)
+    recent.append(now)
+    _fail_log[remote_ip] = recent
 
-
-def _clear_auth_failures(remote_ip: str) -> None:
-    _fail_log.pop(remote_ip, None)
+    if len(_fail_log) > _FAIL_MAX_TRACKED:
+        for ip in list(_fail_log):
+            _recent_failures(ip, now)
+        # Still over the cap (flood of distinct sources): evict the stalest entries.
+        excess = len(_fail_log) - _FAIL_MAX_TRACKED
+        if excess > 0:
+            for ip in sorted(_fail_log, key=lambda k: _fail_log[k][-1])[:excess]:
+                _fail_log.pop(ip, None)
 
 
 def _sha1(s: str) -> str:
@@ -159,23 +175,24 @@ async def _check_auth_with_ratelimit(
 ) -> Optional[str]:
     """
     Wrapper around _check_auth that adds per-IP brute-force protection.
-    Uses request.remote (TCP peer address — not spoofable via headers).
-    On success clears the failure counter for that IP.
-    After _FAIL_MAX failures in _FAIL_WINDOW_SECONDS, inserts a delay before responding.
+    Uses request.remote (resolved by Home Assistant's http component, which
+    honours its trusted-proxy / forwarded-header configuration).
+    After _FAIL_MAX failures in _FAIL_WINDOW_SECONDS the IP is locked out:
+    HTTP 429 is raised before any credential is evaluated.
     """
     remote_ip = request.remote or "unknown"
+    if _is_locked_out(remote_ip):
+        _LOGGER.warning("[%s] Rate limit exceeded for %s → 429", req_id, remote_ip)
+        raise web.HTTPTooManyRequests(
+            text="too many failed attempts",
+            headers={"Retry-After": str(_FAIL_WINDOW_SECONDS)},
+        )
+
     entry_id = _check_auth(request, token_map, req_id)
     if entry_id:
-        _clear_auth_failures(remote_ip)
         return entry_id
 
-    exceeded = _record_auth_failure(remote_ip)
-    if exceeded:
-        _LOGGER.warning(
-            "[%s] Rate limit exceeded for %s — adding %ds delay",
-            req_id, remote_ip, _FAIL_DELAY_SECONDS,
-        )
-        await asyncio.sleep(_FAIL_DELAY_SECONDS)
+    _record_auth_failure(remote_ip)
     return None
 
 
@@ -507,20 +524,22 @@ class GlucoseNGV2AuthView(HomeAssistantView):
     async def get(self, request: web.Request, token: str):
         _LOGGER.debug("GlucoseNGV2AuthView GET received")
 
+        remote_ip = request.remote or "unknown"
+        if _is_locked_out(remote_ip):
+            _LOGGER.warning("GlucoseNGV2AuthView: rate limit exceeded for %s → 429", remote_ip)
+            return web.Response(
+                status=HTTPStatus.TOO_MANY_REQUESTS,
+                text="too many failed attempts",
+                headers={"Retry-After": str(_FAIL_WINDOW_SECONDS)},
+            )
+
         token_map = self._get_token_map()
         entry_id = _find_entry_by_token(token_map, token)
 
         if not entry_id:
-            remote_ip = request.remote or "unknown"
-            exceeded = _record_auth_failure(remote_ip)
-            if exceeded:
-                _LOGGER.warning("GlucoseNGV2AuthView: rate limit exceeded for %s — adding delay", remote_ip)
-                await asyncio.sleep(_FAIL_DELAY_SECONDS)
-            else:
-                _LOGGER.warning("GlucoseNGV2AuthView: token did not match any registered entry → 401")
+            _record_auth_failure(remote_ip)
+            _LOGGER.warning("GlucoseNGV2AuthView: token did not match any registered entry → 401")
             return web.Response(status=HTTPStatus.UNAUTHORIZED, text="unauthorized")
-
-        _clear_auth_failures(request.remote or "unknown")
 
         _LOGGER.debug("GlucoseNGV2AuthView: token matched entry_id=%s ✓", entry_id)
         return web.json_response(
